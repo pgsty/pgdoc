@@ -26,7 +26,9 @@ import html.entities
 import json
 import re
 import shutil
+import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -156,6 +158,24 @@ def parse_book(xml_text: str):
     if root is None or root.tag != "book":
         raise SystemExit("book assembly failed to produce a <book> root")
     return root
+
+
+def chinese_book(fallback: Path):
+    # zh/18 follows the latest minor release. Use live translations only
+    # when their declared edition matches the English page plan.
+    makefile = ZH_DIR / "Makefile"
+    settings = makefile.read_text() if makefile.is_file() else ""
+    version = re.search(r"^PG_VERSION\s*[?:]?=\s*(\S+)", settings, re.M)
+    with tempfile.TemporaryDirectory(prefix="pgdoc-zh-") as work:
+        source = ZH_DIR
+        if not version or version[1] != PG_VERSION:
+            source = Path(work)
+            rev = Path(__file__).with_name(f"pg{PG_VERSION}.rev").read_text().strip()
+            archive = source / "source.tar"
+            subprocess.run(["git", "-C", str(REPO), "archive", "-o", str(archive),
+                            f"{rev}:zh/18"], check=True)
+            subprocess.run(["tar", "-xf", str(archive), "-C", str(source)], check=True)
+        return parse_book(expand_book(source, skip={"pgdoccn-notes"}, fallback=fallback))
 
 
 def annotate_stems(el, stem: str = "postgres"):
@@ -1429,6 +1449,18 @@ def page_rel_path(page: Page, lang: str) -> Path:
     return d / f"{name}{suffix}.md"
 
 
+def write_missing(path: Path, data: bytes):
+    # Link a complete file into place without replacing an editor's or another
+    # build's copy if it appeared while this page was being converted.
+    with tempfile.TemporaryDirectory(prefix=".pgdoc-", dir=path.parent) as work:
+        staged = Path(work) / "resource"
+        staged.write_bytes(data)
+        try:
+            path.hardlink_to(staged)
+        except FileExistsError:
+            pass
+
+
 def render_page(page: Page, lang: str, targets: dict) -> tuple[str, list]:
     r = Renderer(lang, targets, page)
     root = page.el
@@ -1574,6 +1606,8 @@ def collect_keywords(el) -> list:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--lang", default="both", choices=["en", "zh", "both"])
+    ap.add_argument("--missing-only", action="store_true",
+                    help="fill missing edition pages and images, preserving prepared Markdown")
     args = ap.parse_args()
     langs = ["en", "zh"] if args.lang == "both" else [args.lang]
 
@@ -1588,7 +1622,7 @@ def main():
         kinds[p.kind] = kinds.get(p.kind, 0) + 1
     print(f"  pages: {len(man.pages)}  {kinds}")
 
-    for child in sorted(OUT_DIR.iterdir()) if OUT_DIR.exists() else []:
+    for child in sorted(OUT_DIR.iterdir()) if OUT_DIR.exists() and not args.missing_only else []:
         if child.name.startswith("_index"):
             continue
         if child.is_dir():
@@ -1599,7 +1633,11 @@ def main():
     if IMG_SRC.is_dir():
         IMG_OUT.mkdir(parents=True, exist_ok=True)
         for f in IMG_SRC.glob("*.svg"):
-            shutil.copy2(f, IMG_OUT / f.name)
+            dest = IMG_OUT / f.name
+            if not args.missing_only:
+                shutil.copy2(f, dest)
+            elif not dest.is_file():
+                write_missing(dest, f.read_bytes())
 
     warnings: list[str] = []
     en_by_stem: dict[str, list] = {}
@@ -1608,21 +1646,28 @@ def main():
             en_by_stem.setdefault(e.get("__stem", ""), []).append(e)
 
     for lang in langs:
+        if args.missing_only and all(page_rel_path(p, lang).is_file() for p in man.pages):
+            print(f"  [{lang}] all {len(man.pages)} converted pages already present")
+            continue
         if lang == "en":
             tree = en_tree
         else:
             print("assembling ZH book ...")
-            tree = parse_book(expand_book(ZH_DIR, skip={"pgdoccn-notes"},
-                                          fallback=gen_zh))
+            tree = chinese_book(gen_zh)
             annotate_stems(tree)
         pages, missing = bind_language(man, lang, tree, en_by_stem)
         warnings.extend(missing)
         targets = collect_targets(_wrap(pages), lang)
+        if args.missing_only:
+            pages = [p for p in pages if not page_rel_path(p, lang).is_file()]
         for pl in pages:
             path = page_rel_path(pl, lang)
             path.parent.mkdir(parents=True, exist_ok=True)
             md, warns = render_page(pl, lang, targets)
-            path.write_text(md)
+            if args.missing_only:
+                write_missing(path, md.encode("utf-8"))
+            else:
+                path.write_text(md)
             warnings.extend(f"[{lang}] {w}" for w in warns)
         print(f"  [{lang}] wrote {len(pages)} pages")
 

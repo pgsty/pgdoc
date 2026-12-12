@@ -7,44 +7,54 @@
 #   make build     构建静态站点到 public/
 #   make serve     本地预览（默认 14771 端口）
 #   make check     残留标记/内部链接/双语对齐自动化检查
-#   make all       gen + content + check + build
+#   make all       补齐缺页、检查、构建
 
-OINK_REPO   := https://github.com/pgsty/oink
-OINK_COMMIT := ed30247e88f01ae89ef00709fe2e17e211b0a28a
+OINK_REPO   ?= https://github.com/pgsty/oink
+OINK_TAG    := v1.9.1
+OINK_COMMIT := be44c35b5565c1638565293818a3e93869c4c856
 HUGO        ?= hugo
 PYTHON      ?= python3
 PORT        ?= 14771
 
-.PHONY: theme gen content build serve check clean all
+.PHONY: theme gen content prepare build serve check clean all
 
-all: gen content check build
+all: check build
 
 theme:
-	@test -d themes/oink || { \
-	  echo "Fetching Oink theme $(OINK_COMMIT) ..."; \
-	  rm -rf themes/.oink-tmp; mkdir -p themes; \
-	  git clone --no-checkout $(OINK_REPO) themes/.oink-tmp && \
-	  git -C themes/.oink-tmp checkout $(OINK_COMMIT) && \
-	  rm -rf themes/.oink-tmp/.git themes/.oink-tmp/tests \
-	         themes/.oink-tmp/images themes/.oink-tmp/bin && \
-	  echo "$(OINK_COMMIT)" > themes/.oink-tmp/.oink-commit && \
-	  mv themes/.oink-tmp themes/oink; }
+	@set -eu; \
+	if test "$$(cat themes/oink/.oink-commit 2>/dev/null)" = "$(OINK_COMMIT)"; then exit 0; fi; \
+	mkdir -p themes .hugo_cache; \
+	work=$$(mktemp -d "$$(pwd)/.hugo_cache/oink.XXXXXX"); \
+	trap 'rm -rf "$$work"' EXIT; \
+	git init -q --bare "$$work/repo"; \
+	git -C "$$work/repo" fetch -q --depth=1 "$(OINK_REPO)" "refs/tags/$(OINK_TAG)"; \
+	test "$$(git -C "$$work/repo" rev-parse 'FETCH_HEAD^{commit}')" = "$(OINK_COMMIT)"; \
+	git -C "$$work/repo" archive -o "$$work/theme.tar" "$(OINK_COMMIT)" \
+	  assets data i18n layouts schema static go.mod hugo.yaml theme.toml LICENSE NOTICE VENDOR.json README.md; \
+	mkdir "$$work/oink"; tar -xf "$$work/theme.tar" -C "$$work/oink"; \
+	echo "$(OINK_COMMIT)" > "$$work/oink/.oink-commit"; \
+	if test -e themes/oink; then \
+	  previous=$$(mktemp -d .hugo_cache/previous-oink.XXXXXX); \
+	  mv themes/oink "$$previous/oink"; echo "Previous theme saved in $$previous/oink"; \
+	fi; \
+	mv "$$work/oink" themes/oink
 
-gen:
-	@test -d themes/oink || $(MAKE) theme
-	@test -f tools/generated/wait_event_types.sgml || $(PYTHON) tools/fetch_pgsrc.py
+gen: theme
 	@bash tools/generate_tables.sh
 
 content: gen
 	$(PYTHON) tools/convert.py
 
-build: content
+prepare: gen
+	$(PYTHON) tools/convert.py --missing-only
+
+build: prepare
 	$(HUGO) --gc --minify --printPathWarnings
 
-serve: content
+serve: prepare
 	$(HUGO) server --bind 127.0.0.1 --port $(PORT)
 
-check: content
+check: prepare
 	$(PYTHON) -m unittest discover -s tools -p 'test_*.py'
 	$(PYTHON) tools/check_content.py
 
